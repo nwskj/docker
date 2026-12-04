@@ -207,6 +207,11 @@ jobs:
                       h.update(chunk)
               diff = h.hexdigest()
 
+              pkg = f"pkg-{arch}"
+              shutil.rmtree(pkg, ignore_errors=True)
+              os.makedirs(pkg)
+              shutil.move(layer, os.path.join(pkg, "layer.tar"))
+
               cfg = {
                   "architecture": arch,
                   "os": "linux",
@@ -215,17 +220,18 @@ jobs:
                   "rootfs": {"type": "layers", "diff_ids": [f"sha256:{diff}"]},
                   "history": [{"created": CREATED, "created_by": "ADD rootfs.tar.gz / # buildkit"}],
               }
-              cfile = f"config-{arch}.json"
-              with open(cfile, "w") as f:
+              with open(os.path.join(pkg, "config.json"), "w") as f:
                   json.dump(cfg, f, separators=(",", ":"))
-              with open(f"manifest-{arch}.json", "w") as f:
-                  json.dump([{"Config": cfile,
+              with open(os.path.join(pkg, "manifest.json"), "w") as f:
+                  json.dump([{"Config": "config.json",
                               "RepoTags": [f"{IMAGE}:{VER}-{arch}"],
-                              "Layers": [layer]}], f, separators=(",", ":"))
-              with tarfile.open(f"image-{arch}.tar", "w", format=tarfile.GNU_FORMAT) as t:
-                  for n in (f"manifest-{arch}.json", cfile, layer):
-                      t.add(n, arcname=n)
-              print(f"{arch}: layer={os.path.getsize(layer)} archive={os.path.getsize(f'image-{arch}.tar')}")
+                              "Layers": ["layer.tar"]}], f, separators=(",", ":"))
+
+              out = f"image-{arch}.tar"
+              with tarfile.open(out, "w", format=tarfile.GNU_FORMAT) as t:
+                  for n in ("manifest.json", "config.json", "layer.tar"):
+                      t.add(os.path.join(pkg, n), arcname=n)
+              print(f"{arch}: layer={os.path.getsize(os.path.join(pkg, 'layer.tar'))} archive={os.path.getsize(out)}")
           PY
           python3 mkarch.py
           ls -l image-*.tar
