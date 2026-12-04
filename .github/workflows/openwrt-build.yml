@@ -10,7 +10,6 @@ permissions:
   packages: write
 
 env:
-  PROJECT: openwrt
   INTERVAL_DAYS: 25
   MIRRORS: "https://gh-proxy.com/ https://ghfast.top/"
 
@@ -20,6 +19,19 @@ jobs:
     outputs:
       run: ${{ steps.decide.outputs.run }}
     steps:
+      - name: Resolve project name automatically
+        id: proj
+        run: |
+          set -euo pipefail
+          WF="${GITHUB_WORKFLOW}"
+          case "${WF}" in
+            *-build) P="${WF%-build}" ;;
+            *) P="$(echo '${{ github.event.repository.name }}' | sed 's/-build$//')" ;;
+          esac
+          case "${P}" in ""|"-build") P="image" ;; esac
+          echo "PROJECT=${P}" >> "$GITHUB_ENV"
+          echo "resolved project=${P} (from workflow '${WF}')"
+
       - name: Decide whether to build
         id: decide
         env:
@@ -52,6 +64,18 @@ jobs:
     if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
+      - name: Resolve project name automatically
+        run: |
+          set -euo pipefail
+          WF="${GITHUB_WORKFLOW}"
+          case "${WF}" in
+            *-build) P="${WF%-build}" ;;
+            *) P="$(echo '${{ github.event.repository.name }}' | sed 's/-build$//')" ;;
+          esac
+          case "${P}" in ""|"-build") P="image" ;; esac
+          echo "PROJECT=${P}" >> "$GITHUB_ENV"
+          echo "resolved project=${P} (from workflow '${WF}')"
+
       - name: Checkout
         uses: actions/checkout@v7
 
