@@ -1,17 +1,19 @@
-name: Build OpenWrt Stable Docker (amd64 + arm64)
+name: Build OpenWrt Docker + Release
 
 on:
   push:
     branches: [ main ]
     paths-ignore:
       - "**.md"
+    tags: [ "v*" ]
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
   packages: write
 
 env:
+  PROJECT: openwrt
   OW_VERSION: "25.12.6"
   AMD64_URL: "https://downloads.openwrt.org/releases/25.12.6/targets/x86/64/openwrt-25.12.6-x86-64-rootfs.tar.gz"
   ARM64_URL: "https://downloads.openwrt.org/releases/25.12.6/targets/armsr/armv8/openwrt-25.12.6-armsr-armv8-rootfs.tar.gz"
@@ -26,7 +28,7 @@ jobs:
       - name: Resolve image name (ghcr requires lowercase)
         run: |
           OWNER=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')
-          echo "IMAGE=ghcr.io/${OWNER}/openwrt" >> "$GITHUB_ENV"
+          echo "IMAGE=ghcr.io/${OWNER}/${PROJECT}" >> "$GITHUB_ENV"
 
       - name: Download and verify rootfs
         run: |
@@ -90,3 +92,64 @@ jobs:
           grep -q 'linux/amd64' manifest.txt
           grep -q 'linux/arm64' manifest.txt
           echo "manifest verified: amd64 + arm64"
+
+      - name: Prepare release metadata and notes
+        run: |
+          set -euo pipefail
+          TS=$(date -u +%Y.%m.%d-%H.%M)
+          OWNER=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')
+          {
+            echo "TAG=${PROJECT}-${OW_VERSION}-${TS}"
+            echo "TITLE=${PROJECT} ${OW_VERSION} ${TS}"
+            echo "ASSET_AMD64=docker-${PROJECT}-${OW_VERSION}-amd64.tar.xz"
+            echo "ASSET_ARM64=docker-${PROJECT}-${OW_VERSION}-arm64.tar.xz"
+          } >> "$GITHUB_ENV"
+          cat > RELEASE_NOTES.md <<EOF
+          OpenWrt ${OW_VERSION} 官方 rootfs 容器镜像，amd64 与 arm64 双架构，导入即用。
+
+          xz -d docker-${PROJECT}-${OW_VERSION}-amd64.tar.xz
+          docker load -i docker-${PROJECT}-${OW_VERSION}-amd64.tar
+          docker run -it --privileged --name owrt ghcr.io/${OWNER}/${PROJECT}:${OW_VERSION}
+
+          进容器 passwd 设 root 密码，/etc/init.d/dropbear 开 SSH。
+
+          接管宿主流量加 --network host；旁路由固定 IP 避开宿主 DHCP；配置挂 -v owrt-etc:/etc。
+
+          procd 必须 --privileged，nftables 部分受限，适合测试与轻量旁路由。
+          EOF
+          wc -m RELEASE_NOTES.md
+
+      - name: Export single-platform images
+        run: |
+          set -euo pipefail
+          docker pull --platform linux/amd64 "${IMAGE}:${OW_VERSION}-amd64"
+          docker pull --platform linux/arm64 "${IMAGE}:${OW_VERSION}-arm64"
+          docker save -o image-amd64.tar "${IMAGE}:${OW_VERSION}-amd64"
+          docker save -o image-arm64.tar "${IMAGE}:${OW_VERSION}-arm64"
+          ls -l image-*.tar
+
+      - name: Max compression (xz -9e)
+        run: |
+          set -euo pipefail
+          xz -9e -T0 -k image-amd64.tar
+          xz -9e -T0 -k image-arm64.tar
+          mv image-amd64.tar.xz "$ASSET_AMD64"
+          mv image-arm64.tar.xz "$ASSET_ARM64"
+          rm -f image-*.tar
+          sha256sum "$ASSET_AMD64" "$ASSET_ARM64" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -lh "$ASSET_AMD64" "$ASSET_ARM64"
+
+      - name: Create Release
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" \
+            "$ASSET_AMD64" "$ASSET_ARM64" SHA256SUMS.txt \
+            --title "$TITLE" \
+            --notes-file RELEASE_NOTES.md \
+            --repo "${{ github.repository }}"
+          gh release view "$TAG" --repo "${{ github.repository }}" --json name,assets \
+            --template '{{.name}}: {{range .assets}}{{.name}} {{.size}}B {{end}}{{"\n"}}'
