@@ -1,0 +1,92 @@
+name: Build OpenWrt Stable Docker (amd64 + arm64)
+
+on:
+  push:
+    branches: [ main ]
+    paths-ignore:
+      - "**.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  OW_VERSION: "25.12.6"
+  AMD64_URL: "https://downloads.openwrt.org/releases/25.12.6/targets/x86/64/openwrt-25.12.6-x86-64-rootfs.tar.gz"
+  ARM64_URL: "https://downloads.openwrt.org/releases/25.12.6/targets/armsr/armv8/openwrt-25.12.6-armsr-armv8-rootfs.tar.gz"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Resolve image name (ghcr requires lowercase)
+        run: |
+          OWNER=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')
+          echo "IMAGE=ghcr.io/${OWNER}/openwrt" >> "$GITHUB_ENV"
+
+      - name: Download and verify rootfs
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o rootfs-amd64.tar.gz "$AMD64_URL"
+          curl -fsSL --retry 3 -o rootfs-arm64.tar.gz "$ARM64_URL"
+          tar -tzf rootfs-amd64.tar.gz > listing-amd64.txt
+          tar -tzf rootfs-arm64.tar.gz > listing-arm64.txt
+          grep -qx './sbin/init' listing-amd64.txt
+          grep -qx './sbin/init' listing-arm64.txt
+          ls -l rootfs-*.tar.gz
+
+      - name: Generate Dockerfiles (no Dockerfile in repo)
+        run: |
+          set -euo pipefail
+          printf 'FROM scratch\nADD rootfs-amd64.tar.gz /\nCMD ["/sbin/init"]\n' > Dockerfile.amd64
+          printf 'FROM scratch\nADD rootfs-arm64.tar.gz /\nCMD ["/sbin/init"]\n' > Dockerfile.arm64
+          cat Dockerfile.amd64 Dockerfile.arm64
+
+      - name: Setup Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push amd64
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile.amd64
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE }}:${{ env.OW_VERSION }}-amd64
+
+      - name: Build and push arm64
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile.arm64
+          platforms: linux/arm64
+          push: true
+          tags: ${{ env.IMAGE }}:${{ env.OW_VERSION }}-arm64
+
+      - name: Create multi-arch manifest
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create \
+            -t "${IMAGE}:${OW_VERSION}" \
+            -t "${IMAGE}:latest" \
+            "${IMAGE}:${OW_VERSION}-amd64" \
+            "${IMAGE}:${OW_VERSION}-arm64"
+
+      - name: Verify published manifest
+        run: |
+          set -euo pipefail
+          docker buildx imagetools inspect "${IMAGE}:${OW_VERSION}" > manifest.txt
+          grep -q 'linux/amd64' manifest.txt
+          grep -q 'linux/arm64' manifest.txt
+          echo "manifest verified: amd64 + arm64"
