@@ -65,6 +65,7 @@ jobs:
           file: ./Dockerfile.amd64
           platforms: linux/amd64
           push: true
+          provenance: false
           tags: ${{ env.IMAGE }}:${{ env.OW_VERSION }}-amd64
 
       - name: Build and push arm64
@@ -74,6 +75,7 @@ jobs:
           file: ./Dockerfile.arm64
           platforms: linux/arm64
           push: true
+          provenance: false
           tags: ${{ env.IMAGE }}:${{ env.OW_VERSION }}-arm64
 
       - name: Create multi-arch manifest
@@ -119,13 +121,15 @@ jobs:
           EOF
           wc -m RELEASE_NOTES.md
 
-      - name: Export single-platform images
+      - name: Export docker-load archives (uncompressed layers)
         run: |
           set -euo pipefail
-          docker pull --platform linux/amd64 "${IMAGE}:${OW_VERSION}-amd64"
-          docker pull --platform linux/arm64 "${IMAGE}:${OW_VERSION}-arm64"
-          docker save -o image-amd64.tar "${IMAGE}:${OW_VERSION}-amd64"
-          docker save -o image-arm64.tar "${IMAGE}:${OW_VERSION}-arm64"
+          docker buildx build --platform linux/amd64 -f Dockerfile.amd64 \
+            --provenance=false -t "${IMAGE}:${OW_VERSION}-amd64" \
+            --output type=docker,dest=image-amd64.tar .
+          docker buildx build --platform linux/arm64 -f Dockerfile.arm64 \
+            --provenance=false -t "${IMAGE}:${OW_VERSION}-arm64" \
+            --output type=docker,dest=image-arm64.tar .
           ls -l image-*.tar
 
       - name: Max compression (xz -9e)
@@ -133,12 +137,24 @@ jobs:
           set -euo pipefail
           xz -9e -T0 -k image-amd64.tar
           xz -9e -T0 -k image-arm64.tar
+          for f in image-amd64.tar image-arm64.tar; do
+            printf '%s raw=%s xz=%s\n' "$f" "$(stat -c%s "$f")" "$(stat -c%s "$f.xz")"
+          done
           mv image-amd64.tar.xz "$ASSET_AMD64"
           mv image-arm64.tar.xz "$ASSET_ARM64"
           rm -f image-*.tar
           sha256sum "$ASSET_AMD64" "$ASSET_ARM64" > SHA256SUMS.txt
           cat SHA256SUMS.txt
           ls -lh "$ASSET_AMD64" "$ASSET_ARM64"
+
+      - name: Verify archives load and run
+        run: |
+          set -euo pipefail
+          xz -dc "$ASSET_AMD64" | docker load
+          xz -dc "$ASSET_ARM64" | docker load
+          docker image inspect "${IMAGE}:${OW_VERSION}-amd64" -f 'amd64 arch={{.Architecture}} cmd={{json .Config.Cmd}}'
+          docker image inspect "${IMAGE}:${OW_VERSION}-arm64" -f 'arm64 arch={{.Architecture}} cmd={{json .Config.Cmd}}'
+          docker run --rm --entrypoint /bin/busybox "${IMAGE}:${OW_VERSION}-amd64" echo "loaded-archive-runs-ok"
 
       - name: Create Release
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
