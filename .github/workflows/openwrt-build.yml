@@ -206,7 +206,7 @@ jobs:
 
           ## 八、校验下载是否完整
           curl -fL -O "@@DL@@/SHA256SUMS.txt"
-          sha256sum -c SHA256SUMS.txt
+          sha256sum -c --ignore-missing SHA256SUMS.txt   # --ignore-missing：只校验你下过的那一个包
           EOF
           sed "s|@@DL@@|${REL_BASE}|g" RELEASE_NOTES.tpl > RELEASE_NOTES.md
 
