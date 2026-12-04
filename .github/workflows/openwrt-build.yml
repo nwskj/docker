@@ -11,8 +11,8 @@ permissions:
 
 env:
   PROJECT: openwrt
-  RETENTION_DAYS: 3
   INTERVAL_DAYS: 25
+  MIRRORS: "https://gh-proxy.com/ https://ghfast.top/"
 
 jobs:
   gate:
@@ -28,7 +28,7 @@ jobs:
           set -euo pipefail
           if [ "${{ github.event_name }}" != "schedule" ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
-            echo "manual/tag run -> build"
+            echo "manual run -> build"
             exit 0
           fi
           LAST=$(gh api "repos/${{ github.repository }}/releases" --paginate \
@@ -152,24 +152,45 @@ jobs:
         run: |
           set -euo pipefail
           TS=$(date -u +%Y.%m.%d-%H.%M)
+          TAG="${PROJECT}-${OW_VERSION}-${TS}"
+          REL_BASE="https://github.com/${{ github.repository }}/releases/download/${TAG}"
+          A_AMD64="docker-${PROJECT}-${OW_VERSION}-amd64.tar.xz"
+          A_ARM64="docker-${PROJECT}-${OW_VERSION}-arm64.tar.xz"
           {
-            echo "TAG=${PROJECT}-${OW_VERSION}-${TS}"
+            echo "TAG=${TAG}"
             echo "TITLE=${PROJECT} ${OW_VERSION} ${TS}"
-            echo "ASSET_AMD64=docker-${PROJECT}-${OW_VERSION}-amd64.tar.xz"
-            echo "ASSET_ARM64=docker-${PROJECT}-${OW_VERSION}-arm64.tar.xz"
+            echo "ASSET_AMD64=${A_AMD64}"
+            echo "ASSET_ARM64=${A_ARM64}"
+            echo "REL_BASE=${REL_BASE}"
           } >> "$GITHUB_ENV"
           cat > RELEASE_NOTES.md <<EOF
-          OpenWrt ${OW_VERSION} 官方 rootfs 容器镜像，amd64 与 arm64 双架构，导入即用。
+          OpenWrt ${OW_VERSION} 官方 rootfs 容器镜像，amd64 与 arm64 双架构。
 
-          xz -d docker-${PROJECT}-${OW_VERSION}-amd64.tar.xz
-          docker load -i docker-${PROJECT}-${OW_VERSION}-amd64.tar
+          ## 这是什么
+          用 OpenWrt 官方发布页的 rootfs 原样打包成 Docker 镜像，单层、无二次改造，容器内根文件系统与官方固件一致，由 procd 提供 init。已用 xz -9e 压到最小体积。
+
+          ## 下载
+          主源（amd64）：
+          ${REL_BASE}/${A_AMD64}
+          arm64 把文件名换成 ${A_ARM64} 即可。
+          不想下包也可以直接拉镜像：docker pull ${IMAGE}:${OW_VERSION}
+
+          ## 安装三步
+          xz -d ${A_AMD64}
+          docker load -i ${A_AMD64%.xz}
           docker run -it --privileged --name owrt ${IMAGE}:${OW_VERSION}
 
-          进容器 passwd 设 root 密码，/etc/init.d/dropbear 开 SSH。
+          ## 首次使用
+          容器内执行 passwd 设置 root 密码；需要 SSH 时执行 /etc/init.d/dropbear start，并把 22 端口映射出来（-p 2222:22）。
 
-          接管宿主流量加 --network host；旁路由固定 IP 避开宿主 DHCP；配置挂 -v owrt-etc:/etc。
+          ## 网络说明
+          --network host 可接管宿主流量；旁路由场景给容器固定 IP，并与宿主 DHCP 网段错开；配置要持久化就挂 -v owrt-etc:/etc。
 
-          procd 必须 --privileged，nftables 部分受限，适合测试与轻量旁路由。
+          ## 限制
+          必须 --privileged，procd 依赖它；内核模块与部分 nftables 功能在容器内不可用；适合功能测试、配置演练和轻量旁路由，不等同于物理软路由。
+
+          ## 校验
+          随包提供 SHA256SUMS.txt，下载后执行 sha256sum -c SHA256SUMS.txt。
           EOF
 
       - name: Build docker-load archives with uncompressed layers
@@ -261,6 +282,25 @@ jobs:
           docker run --rm --entrypoint /bin/busybox "${IMAGE}:${OW_VERSION}-amd64" ls -l /etc/openwrt_release
           docker run --rm --entrypoint /bin/busybox "${IMAGE}:${OW_VERSION}-amd64" echo "loaded-archive-runs-ok"
 
+      - name: Delete all previous releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${{ github.repository }}/releases" --paginate -q '.[].tag_name' > old.txt
+          echo "existing releases:"; cat old.txt
+          while read -r tag; do
+            [ -n "$tag" ] || continue
+            case "$tag" in
+              "${PROJECT}-"*)
+                echo "delete $tag"
+                gh release delete "$tag" --yes --cleanup-tag --repo "${{ github.repository }}" ;;
+              *) echo "skip $tag (not ${PROJECT})" ;;
+            esac
+          done < old.txt
+          echo "remaining:"
+          gh api "repos/${{ github.repository }}/releases" --paginate -q '.[].tag_name' || true
+
       - name: Create Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -271,31 +311,41 @@ jobs:
             --title "$TITLE" \
             --notes-file RELEASE_NOTES.md \
             --repo "${{ github.repository }}"
-          gh release view "$TAG" --repo "${{ github.repository }}" --json name,assets \
-            --template '{{.name}}: {{range .assets}}{{.name}} {{.size}}B {{end}}{{"\n"}}'
 
-  prune:
-    needs: [gate, build]
-    if: always() && !cancelled()
-    runs-on: ubuntu-latest
-    steps:
-      - name: Delete releases older than 3 days
+      - name: Verify mirrors and append download links
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          CUTOFF=$(( $(date -u +%s) - ${RETENTION_DAYS} * 86400 ))
-          gh api "repos/${REPO}/releases" --paginate \
-            -q '.[] | "\(.created_at)\t\(.tag_name)"' > rel.tsv
-          cat rel.tsv
-          while IFS="$(printf '\t')" read -r created tag; do
-            case "$tag" in "${PROJECT}-"*) ;; *) echo "skip ${tag}"; continue;; esac
-            TS=$(date -u -d "$created" +%s)
-            if [ "$TS" -lt "$CUTOFF" ]; then
-              echo "delete $tag ($created, $(( ( $(date -u +%s) - TS ) / 86400 ))d old)"
-              gh release delete "$tag" --yes --cleanup-tag --repo "$REPO"
+          EXPECT=$(sha256sum "$ASSET_AMD64" | cut -d' ' -f1)
+          SIZE=$(stat -c%s "$ASSET_AMD64")
+          rm -f mirrors.md
+          for m in ${MIRRORS}; do
+            TMP="mirror_$(echo "$m" | tr -c 'a-z0-9\n' '_').xz"
+            rm -f "$TMP"
+            if curl -fsSL --retry 2 -m 150 -o "$TMP" "${m}${REL_BASE}/${ASSET_AMD64}" \
+              && [ "$(stat -c%s "$TMP" 2>/dev/null || echo 0)" = "$SIZE" ] \
+              && [ "$(sha256sum "$TMP" | cut -d' ' -f1)" = "$EXPECT" ]; then
+              echo "mirror OK: $m"
+              {
+                echo "- $m${REL_BASE}/${ASSET_AMD64}"
+                echo "  同源 arm64：$m${REL_BASE}/${ASSET_ARM64}"
+              } >> mirrors.md
             else
-              echo "keep $tag ($created)"
+              echo "mirror FAIL: $m"
             fi
-          done < rel.tsv
+            rm -f "$TMP"
+          done
+          {
+            echo
+            echo "## 国内加速下载（本次构建实测下载并校验 sha256 通过）"
+            if [ -s mirrors.md ]; then
+              cat mirrors.md
+              echo "用法：上面的地址直接替换主源，其余命令不变。"
+            else
+              echo "本次没有可用加速源，请用主源直连。"
+            fi
+          } >> RELEASE_NOTES.md
+          gh release edit "$TAG" --notes-file RELEASE_NOTES.md --repo "${{ github.repository }}"
+          gh release view "$TAG" --repo "${{ github.repository }}" --json name,assets \
+            --template '{{.name}}: {{range .assets}}{{.name}} {{.size}}B {{end}}{{"\n"}}'
