@@ -163,35 +163,52 @@ jobs:
             echo "ASSET_ARM64=${A_ARM64}"
             echo "REL_BASE=${REL_BASE}"
           } >> "$GITHUB_ENV"
-          cat > RELEASE_NOTES.md <<EOF
-          OpenWrt ${OW_VERSION} 官方 rootfs 容器镜像，amd64 与 arm64 双架构。
+          cat > RELEASE_NOTES.tpl <<EOF
+          OpenWrt ${OW_VERSION} 官方 rootfs 容器镜像，amd64 / arm64 两个包，命令可直接复制执行。
 
-          ## 这是什么
-          用 OpenWrt 官方发布页的 rootfs 原样打包成 Docker 镜像，单层、无二次改造，容器内根文件系统与官方固件一致，由 procd 提供 init。已用 xz -9e 压到最小体积。
+          ## 一、先确认自己是什么架构
+          uname -m
+          aarch64（Armbian、树莓派、电视盒子、软路由 ARM 板）→ 用 arm64 包
+          x86_64（普通 PC、N100 软路由）→ 用 amd64 包
 
-          ## 下载
-          主源（amd64）：
-          ${REL_BASE}/${A_AMD64}
-          arm64 把文件名换成 ${A_ARM64} 即可。
-          不想下包也可以直接拉镜像：docker pull ${IMAGE}:${OW_VERSION}
+          ## 二、arm64 板子：整段复制
+          cd ~
+          curl -fL -O "@@DL@@/${A_ARM64}"
+          xz -d ${A_ARM64}
+          docker load -i ${A_ARM64%.xz}
+          docker run -it --privileged --name owrt ${IMAGE}:${OW_VERSION}-arm64
 
-          ## 安装三步
+          ## 三、amd64 机器：整段复制
+          cd ~
+          curl -fL -O "@@DL@@/${A_AMD64}"
           xz -d ${A_AMD64}
           docker load -i ${A_AMD64%.xz}
-          docker run -it --privileged --name owrt ${IMAGE}:${OW_VERSION}
+          docker run -it --privileged --name owrt ${IMAGE}:${OW_VERSION}-amd64
 
-          ## 首次使用
-          容器内执行 passwd 设置 root 密码；需要 SSH 时执行 /etc/init.d/dropbear start，并把 22 端口映射出来（-p 2222:22）。
+          ## 四、标签容易写错，记住这两点
+          load 出来的镜像名带 -arm64 / -amd64 后缀，就是上面 run 里用的那个。
+          写成 ${IMAGE}:${OW_VERSION} 或 :latest 本地并不存在，docker 会去 ghcr.io 现拉，国内线路会长时间卡住。
+          嫌名字长可以打短标签：
+          docker tag ${IMAGE}:${OW_VERSION}-arm64 openwrt:${OW_VERSION}
+          docker run -it --privileged --name owrt openwrt:${OW_VERSION}
 
-          ## 网络说明
-          --network host 可接管宿主流量；旁路由场景给容器固定 IP，并与宿主 DHCP 网段错开；配置要持久化就挂 -v owrt-etc:/etc。
+          ## 五、进容器之后
+          passwd                        # 设 root 密码
+          /etc/init.d/dropbear start    # 开 SSH（需先映射端口 -p 2222:22）
 
-          ## 限制
-          必须 --privileged，procd 依赖它；内核模块与部分 nftables 功能在容器内不可用；适合功能测试、配置演练和轻量旁路由，不等同于物理软路由。
+          ## 六、常用启动参数
+          --network host          接管宿主机流量
+          -p 2222:22              映射 SSH
+          -v owrt-etc:/etc        配置持久化，重启不丢
 
-          ## 校验
-          随包提供 SHA256SUMS.txt，下载后执行 sha256sum -c SHA256SUMS.txt。
+          ## 七、限制
+          必须带 --privileged，procd 依赖它；内核模块和部分 nftables 功能在容器内用不了；适合功能测试、配置演练、轻量旁路由，不等同于物理软路由。
+
+          ## 八、校验下载是否完整
+          curl -fL -O "@@DL@@/SHA256SUMS.txt"
+          sha256sum -c SHA256SUMS.txt
           EOF
+          sed "s|@@DL@@|${REL_BASE}|g" RELEASE_NOTES.tpl > RELEASE_NOTES.md
 
       - name: Build docker-load archives with uncompressed layers
         run: |
@@ -312,7 +329,7 @@ jobs:
             --notes-file RELEASE_NOTES.md \
             --repo "${{ github.repository }}"
 
-      - name: Verify mirrors and append download links
+      - name: Verify mirrors and rewrite notes with working download prefix
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -320,6 +337,7 @@ jobs:
           EXPECT=$(sha256sum "$ASSET_AMD64" | cut -d' ' -f1)
           SIZE=$(stat -c%s "$ASSET_AMD64")
           rm -f mirrors.md
+          BEST=""
           for m in ${MIRRORS}; do
             TMP="mirror_$(echo "$m" | tr -c 'a-z0-9\n' '_').xz"
             rm -f "$TMP"
@@ -327,25 +345,41 @@ jobs:
               && [ "$(stat -c%s "$TMP" 2>/dev/null || echo 0)" = "$SIZE" ] \
               && [ "$(sha256sum "$TMP" | cut -d' ' -f1)" = "$EXPECT" ]; then
               echo "mirror OK: $m"
+              if [ -z "$BEST" ]; then
+                BEST="$m"
+              fi
               {
+                echo "- $m${REL_BASE}/${ASSET_ARM64}"
                 echo "- $m${REL_BASE}/${ASSET_AMD64}"
-                echo "  同源 arm64：$m${REL_BASE}/${ASSET_ARM64}"
               } >> mirrors.md
             else
               echo "mirror FAIL: $m"
             fi
             rm -f "$TMP"
           done
+
+          if [ -n "$BEST" ]; then
+            echo "使用加速前缀: ${BEST}"
+            DL="${BEST}${REL_BASE}"
+          else
+            echo "无可用加速源，简介使用主源直连"
+            DL="${REL_BASE}"
+          fi
+          sed "s|@@DL@@|${DL}|g" RELEASE_NOTES.tpl > RELEASE_NOTES.md
+
           {
             echo
-            echo "## 国内加速下载（本次构建实测下载并校验 sha256 通过）"
+            echo "## 九、加速地址（本次构建实测下载并比对 sha256 通过）"
             if [ -s mirrors.md ]; then
+              echo "上面命令里的下载地址已经自动替换成最快的可用加速源；也可以用下面任一条直链："
               cat mirrors.md
-              echo "用法：上面的地址直接替换主源，其余命令不变。"
             else
-              echo "本次没有可用加速源，请用主源直连。"
+              echo "本次没有可用加速源，命令里用的是 GitHub 主源，建议挂代理或稍后重试。"
             fi
+            echo "加速源由每次构建实测筛选，失效的不会出现；主源地址："
+            echo "${REL_BASE}"
           } >> RELEASE_NOTES.md
+
           gh release edit "$TAG" --notes-file RELEASE_NOTES.md --repo "${{ github.repository }}"
           gh release view "$TAG" --repo "${{ github.repository }}" --json name,assets \
             --template '{{.name}}: {{range .assets}}{{.name}} {{.size}}B {{end}}{{"\n"}}'
